@@ -1,27 +1,39 @@
+mod net_opts;
 mod resp_parser;
 mod storage;
-use crate::resp_parser::{Command, ContentType, RespRequest};
-use crate::storage::TimeKeyValueStorage;
 
-use std::vec;
-use std::{
-    cmp::Ordering,
-    env::args,
-    fmt, i64,
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
-    thread,
-};
+use crate::resp_parser::{encode_command, Frame, ParseResult, ProtocolError};
+use crate::storage::Storage;
+
 use base64::prelude::*;
-use resp_parser::{string_to_simple_resp, to_bulk_string};
+use std::{
+    env, fmt,
+    io::{self, ErrorKind, Read, Write},
+    net::{TcpListener, TcpStream},
+    process,
+    sync::{Arc, Mutex, MutexGuard},
+    thread,
+    time::Duration,
+};
 
-
-const EMPTY_RDB_BASE64 :&str= 
+const EMPTY_RDB_BASE64: &str =
 "UkVESVMwMDEx+glyZWRpcy12ZXIFNy4yLjD6CnJlZGlzLWJpdHPAQPoFY3RpbWXCbQi8ZfoIdXNlZC1tZW3CsMQQAPoIYW9mLWJhc2XAAP/wbjv+wP9aog==";
 
+/// How much we ask the kernel for per `read()`. Frames can be larger; they
+/// just take several reads to arrive.
+const READ_CHUNK: usize = 16 * 1024;
+/// Same as Redis' `client-query-buffer-limit`. Bytes a client has sent that
+/// don't yet form a complete command can't grow past this.
+const MAX_QUERY_BUFFER: usize = 1024 * 1024 * 1024;
+/// Same as Redis' `tcp-keepalive` default.
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(300);
+/// A master that stops answering mid-handshake shouldn't hang startup forever.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone)]
+type Db = Arc<Mutex<Storage<Vec<u8>, Vec<u8>>>>;
+type SharedState = Arc<Mutex<ReplicationState>>;
+
+#[derive(Debug, Clone, Copy)]
 enum Role {
     Master,
     Slave,
@@ -36,341 +48,395 @@ impl fmt::Display for Role {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-struct RedisReplicationState {
+#[derive(Debug)]
+struct ReplicationState {
     role: Role,
-    connected_slaves: usize,
     master_replid: String,
-    master_repl_offset: usize,
-    second_repl_offset: i32,
-    repl_acklog_active: usize,
-    repl_backlog_size: i32,
-    repl_backlog_first_byte_offset: usize,
-    repl_backlog_histlen: i32,
+    master_repl_offset: u64,
 }
 
-impl RedisReplicationState {
-    fn new() -> Self {
-        Self {
-            role: Role::Master,
-            connected_slaves: 0,
-            master_replid: String::from("8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"),
-            master_repl_offset: 0,
-            second_repl_offset: 0,
-            repl_acklog_active: 0,
-            repl_backlog_size: 0,
-            repl_backlog_first_byte_offset: 0,
-            repl_backlog_histlen: 0,
-        }
-    }
-    fn to_string_vec(self) -> Vec<String> {
-        let mut string_vec = vec![];
-
-        string_vec.push("#Replication".to_string());
-        string_vec.push(format!("role:{:#?}", self.role));
-        string_vec.push(format!("connected_slaves:{}", self.connected_slaves));
-        string_vec.push(format!("master_replid:{}", self.master_replid));
-        string_vec.push(format!("second_repl_offset:{}", self.second_repl_offset));
-        string_vec.push(format!("repl_backlog_size:{}", self.repl_backlog_size));
-        string_vec.push(format!(
-            "repl_backlog_first_byte_offset:{}",
-            self.repl_backlog_first_byte_offset,
-        ));
-        string_vec.push(format!(
-            "repl_backlog_histlen:{}",
-            self.repl_backlog_histlen
-        ));
-
-        string_vec
-    }
+/// Locks a mutex even if another thread panicked while holding it.
+///
+/// Before, one bad request (`GET` with no key) panicked while holding the
+/// storage lock, which "poisoned" it, and every later GET/SET from every
+/// client then panicked too. Request handling no longer panics on bad
+/// input, and as a second line of defence we recover the data from a
+/// poisoned lock: the store is a plain HashMap, which a panic can't leave
+/// in a memory-unsafe state.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn handle_request(
-    request: RespRequest,
-    mut stream: TcpStream,
-    storage: Arc<Mutex<TimeKeyValueStorage<String, String>>>,
-    state: Arc<Mutex<RedisReplicationState>>,
-) {
-    let pong = "+PONG\r\n";
+/// A TCP stream plus the bytes received on it that haven't been parsed yet.
+struct Connection {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
 
-    if matches!(request.command, Command::None) {
-        let error = format!(
-            "-ERR Unknown command '{}'\r\n",
-            request.arguments.first().unwrap().content
-        );
-        stream.write_all(error.as_bytes()).unwrap();
-    } else if matches!(request.command, Command::Ping) {
-        stream.write_all(pong.as_bytes()).unwrap();
-    } else if matches!(request.command, Command::Echo) {
-        let count = request.arguments.len();
-        let mut message: String;
+impl Connection {
+    fn new(stream: TcpStream) -> Self {
+        Self { stream, buf: Vec::new() }
+    }
 
-        match count.cmp(&1) {
-            Ordering::Greater => {
-                message = format!("*{}\r\n", count);
-
-                for arg in &request.arguments {
-                    if matches!(arg.content_type, ContentType::BulkString) {
-                        message += &to_bulk_string(arg.content.clone());
-                    }
+    /// Appends whatever the kernel has (at least one byte) to the buffer.
+    /// Returns `Ok(false)` when the peer has closed the connection.
+    fn fill(&mut self) -> io::Result<bool> {
+        let mut chunk = [0u8; READ_CHUNK];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    return Ok(true);
                 }
-            }
-            Ordering::Equal => {
-                if let Some(first_arg) = request.arguments.first() {
-                    message = to_bulk_string(first_arg.content.clone());
-                } else {
-                    message = string_to_simple_resp("ERR no arguments found", '-');
-                }
-            }
-            Ordering::Less => {
-                message = string_to_simple_resp("ERR no arguments provided", '-');
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
         }
+    }
 
-        stream.write_all(message.as_bytes()).unwrap();
-    } else if matches!(request.command, Command::Set) {
-        // Block thread only when the parsed command requires storage access
-        let mut storage_hash = storage.lock().unwrap();
-        let count = request.arguments.len();
-
-        let message: String = if count >= 2 {
-            let expiry_ms_string = request.arguments.get(2).unwrap().content.clone();
-
-            let expiry_ms: i64 = match expiry_ms_string.as_str() {
-                "MAX_VALUE" => i64::MAX,
-                _ => expiry_ms_string.parse::<i64>().unwrap(),
-            };
-
-            storage_hash.insert(
-                request.arguments.get(0).unwrap().content.clone(),
-                request.arguments.get(1).unwrap().content.clone(),
-                expiry_ms,
-            );
-            string_to_simple_resp("OK", '+')
-        } else {
-            string_to_simple_resp("ERR wrong number of arguments for 'get' command", '-')
-        };
-        stream.write_all(message.as_bytes()).unwrap();
-    } else if matches!(request.command, Command::Get) {
-        let storage_hash = storage.lock().unwrap();
-        let key = request.arguments.get(0).unwrap().content.clone();
-        let value = storage_hash.get(&key);
-
-        let message = match value {
-            Some(val) => to_bulk_string(val.to_string()),
-
-            None => string_to_simple_resp("-1", '$'),
-        };
-        stream.write_all(message.as_bytes()).unwrap();
-    } else if matches!(request.command, Command::Info) {
-        let mut state_locked = state.lock().unwrap();
-        state_locked.connected_slaves += 1;
-
-        let mut message = String::new();
-
-        if let Some(argument) = request.arguments.get(0) {
-            if argument.content == "replication" {
-                // let string_vec = state_locked.clone().to_string_vec();
-                // message = format!("*{}\r\n", string_vec.len());
-                // for stri in string_vec {
-                //     message += to_bulk_string(stri).as_str();
-                // }
-                let mut content = format!("role:{}\n", state_locked.role);
-                content += format!("master_replid:{}\n", state_locked.master_replid).as_str();
-                content +=
-                    format!("master_repl_offset:{}\n", state_locked.master_repl_offset).as_str();
-                message = to_bulk_string(content);
-            } else {
-                message = String::from("$-1\r\n");
+    /// Reads until `parse` yields one complete item, and removes exactly the
+    /// bytes it used. Anything after it stays buffered for the next call.
+    fn read_item<T>(&mut self, parse: impl Fn(&[u8]) -> ParseResult<T>) -> io::Result<T> {
+        loop {
+            if let Some((item, used)) = parse(&self.buf).map_err(invalid_data)? {
+                self.buf.drain(..used);
+                return Ok(item);
+            }
+            if !self.fill()? {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "connection closed mid-frame"));
             }
         }
-        stream.write_all(message.as_bytes()).unwrap();
-    } else if matches!(request.command, Command::Replconf) {
-        stream.write_all("+OK\r\n".as_bytes()).unwrap();
-    } else if matches!(request.command, Command::Psync) {
-        let mut message = "-Err Invalid format".to_string();
-
-        if request.arguments.get(0).unwrap().content == "?" {
-            let state_locked = state.lock().unwrap();
-            message = format!(
-                "+FULLRESYNC {} {}\r\n",
-                state_locked.master_replid, state_locked.master_repl_offset
-            )
-        }
-        let _ = stream.write(message.as_bytes()).unwrap();
-        let content= BASE64_STANDARD.decode(EMPTY_RDB_BASE64).unwrap();
-        let _ = stream.write(format!("${}\r\n", content.len()).as_bytes()).unwrap();
-        stream.write_all(&content).unwrap();
-
     }
 }
 
-fn handle_client(
-    mut stream: TcpStream,
-    storage: Arc<Mutex<TimeKeyValueStorage<String, String>>>,
-    state: Arc<Mutex<RedisReplicationState>>,
-) {
-    loop {
-        let mut buffer = [0; 256];
-        let bytes_read = match stream.read(&mut buffer) {
-            Ok(0) => {
-                // Connection closed by client
-                println!("[INFO] : Connection closed by client");
-                return;
-            }
-            Ok(n) => n,
-            Err(e) => {
-                println!("[ERROR] : {}", e);
-                return;
-            }
-        };
-
-        let shortened_buffer = &buffer[..bytes_read];
-        let stream_buf = String::from_utf8_lossy(shortened_buffer).into_owned();
-
-        println!("[INFO] : accepted new request");
-        println!(
-            "=====REQUEST==========\n{}======================",
-            stream_buf
-        );
-
-        let resp_request: RespRequest = resp_parser::handle_resp_request(stream_buf);
-
-        handle_request(
-            resp_request,
-            stream.try_clone().unwrap(),
-            storage.clone(),
-            state.clone(),
-        );
-    }
+fn invalid_data(e: ProtocolError) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, e)
 }
 
-fn read_parse_stream(mut stream: TcpStream) -> RespRequest {
-    let mut buffer = [0; 256];
-    let bytes_read = match stream.read(&mut buffer) {
-        Ok(0) => {
-            // Connection closed by client
-            println!("[INFO] : Connection closed by client");
-            return RespRequest::new();
-        }
-        Ok(n) => n,
-        Err(e) => {
-            println!("[ERROR] : {}", e);
-            return RespRequest::new();
-        }
+fn simple(s: &str) -> Vec<u8> {
+    Frame::Simple(s.to_string()).encode()
+}
+
+fn error(msg: impl Into<String>) -> Vec<u8> {
+    Frame::Error(msg.into()).encode()
+}
+
+fn bulk(bytes: &[u8]) -> Vec<u8> {
+    Frame::Bulk(bytes.to_vec()).encode()
+}
+
+fn wrong_args(command: &str) -> Vec<u8> {
+    error(format!("ERR wrong number of arguments for '{command}' command"))
+}
+
+fn upper(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_ascii_uppercase()
+}
+
+/// Runs one command and returns the encoded reply. Never panics on bad
+/// input, and never holds a lock while doing I/O.
+fn execute(args: &[Vec<u8>], db: &Db, state: &SharedState) -> Vec<u8> {
+    let Some((name, rest)) = args.split_first() else {
+        return Vec::new();
     };
-    let shortened_buffer = &buffer[..bytes_read];
-    let stream_buf = String::from_utf8_lossy(shortened_buffer).into_owned();
-    let resp_response: RespRequest = resp_parser::handle_resp_request(stream_buf);
-    resp_response
+
+    match upper(name).as_str() {
+        "PING" => match rest {
+            [] => simple("PONG"),
+            [msg] => bulk(msg),
+            _ => wrong_args("ping"),
+        },
+        "ECHO" => match rest {
+            [msg] => bulk(msg),
+            _ => wrong_args("echo"),
+        },
+        "SET" => cmd_set(rest, db),
+        "GET" => match rest {
+            // Copy the value out so the lock is released before we write
+            // to the socket. Otherwise a client that stops reading (so our
+            // write blocks) would stall every other client.
+            [key] => match lock(db).get(key).cloned() {
+                Some(value) => bulk(&value),
+                None => Frame::Null.encode(),
+            },
+            _ => wrong_args("get"),
+        },
+        "INFO" => cmd_info(rest, state),
+        "REPLCONF" => simple("OK"),
+        "PSYNC" => cmd_psync(rest, state),
+        _ => error(format!("ERR unknown command '{}'", String::from_utf8_lossy(name))),
+    }
 }
 
-fn main() {
-    println!("[INFO] : Logs will appear here!");
+fn cmd_set(args: &[Vec<u8>], db: &Db) -> Vec<u8> {
+    let [key, value, options @ ..] = args else {
+        return wrong_args("set");
+    };
 
-    let storage_struct = Arc::new(Mutex::new(TimeKeyValueStorage::<String, String>::new()));
-    let mut replication_state = RedisReplicationState::new();
-    let arguments: Vec<String> = args().collect();
-
-    let mut address = String::from("127.0.0.1:");
-    let mut port = String::from("6379");
-
-    if arguments.len() >= 2 && arguments[1] == "--port" {
-        if let Ok(_port_number) = arguments[2].parse::<u16>() {
-            port = arguments[2].clone();
+    let ttl = match options {
+        [] => None,
+        [unit, amount] => {
+            let amount = match std::str::from_utf8(amount).ok().and_then(|s| s.parse::<i64>().ok()) {
+                Some(n) if n > 0 => n as u64,
+                Some(_) => return error("ERR invalid expire time in 'set' command"),
+                None => return error("ERR value is not an integer or out of range"),
+            };
+            match upper(unit).as_str() {
+                "PX" => Some(Duration::from_millis(amount)),
+                "EX" => Some(Duration::from_secs(amount)),
+                _ => return error("ERR syntax error"),
+            }
         }
-    }
-    if let Some(replicaof_index) = arguments.iter().position(|arg| arg == "--replicaof") {
-        if replicaof_index + 2 <= arguments.len() {
-            let mut host_port = arguments[replicaof_index + 1]
-                .split_whitespace()
-                .into_iter();
-            let host = host_port.next().expect("[Error] Could not read host");
-            let port = host_port.next().expect("[Error] Could not read port");
+        _ => return error("ERR syntax error"),
+    };
 
-            println!("Master Host: {} {}", host, port);
-            replication_state.role = Role::Slave;
+    lock(db).set(key.clone(), value.clone(), ttl);
+    simple("OK")
+}
 
-            let mut stream = TcpStream::connect(format!("{}:{}", host, port))
-                .expect("[ERROR] Could not connect to master");
-
-            // --------- HANDSHAKE BEGINS---------------------
-            let ping = format!("*1\r\n{}", to_bulk_string("PING".to_string()));
-
-            stream
-                .write_all(ping.as_bytes())
-                .expect("[ERROR] Could not ping master");
-            let parsed_response_ping = read_parse_stream(
-                stream
-                    .try_clone()
-                    .expect("[ERROR] Could not read the master"),
+fn cmd_info(args: &[Vec<u8>], state: &SharedState) -> Vec<u8> {
+    let section = args.first().map(|s| upper(s));
+    match section.as_deref() {
+        None | Some("REPLICATION") | Some("ALL") | Some("EVERYTHING") => {
+            let state = lock(state);
+            let content = format!(
+                "# Replication\r\nrole:{}\r\nmaster_replid:{}\r\nmaster_repl_offset:{}\r\n",
+                state.role, state.master_replid, state.master_repl_offset
             );
-            println!("{:#?}", parsed_response_ping.arguments);
-            if parsed_response_ping
-                .arguments
-                .get(0)
-                .unwrap()
-                .content
-                .to_uppercase()
-                == "PONG"
-            {
-                println!("[INFO] Ping Successful");
-                let message = format!(
-                    "*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$4\r\n{}\r\n",
-                    6380
-                );
-                stream
-                    .write_all(message.as_bytes())
-                    .expect("Could not write REPLCONF to master");
-                let second_response = read_parse_stream(stream.try_clone().unwrap());
-                if second_response.arguments.get(0).unwrap().content == "OK" {
-                    println!("[INFO] REPLCONF 1 Successful");
+            bulk(content.as_bytes())
+        }
+        // Real Redis returns an empty string for sections it has no data for.
+        Some(_) => bulk(b""),
+    }
+}
 
-                    stream
-                        .write_all(
-                            "*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n".as_bytes(),
-                        )
-                        .unwrap();
-                    if let Some(third_response) = read_parse_stream(stream.try_clone().unwrap())
-                        .arguments
-                        .get(0)
-                    {
-                        if third_response.content == "OK" {
-                            println!("[INFO] REPLCONF 2 Successful");
-                            stream
-                                .write_all(
-                                    "*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n".as_bytes(),
-                                )
-                                .expect("[ERROR] Handshake (3/3) Failed");
-                            if let Some(_) = read_parse_stream(stream.try_clone().unwrap())
-                                .arguments
-                                .get(0)
-                            {
-                            let rdb_data = read_parse_stream(stream.try_clone().unwrap());                           }
-                            println!("[INFO] Handshake Successfull");
+fn cmd_psync(args: &[Vec<u8>], state: &SharedState) -> Vec<u8> {
+    if args.len() != 2 {
+        return wrong_args("psync");
+    }
+    // There's no replication backlog, so every PSYNC is a full resync.
+    let mut reply = {
+        let state = lock(state);
+        simple(&format!("FULLRESYNC {} {}", state.master_replid, state.master_repl_offset))
+    };
+    let rdb = BASE64_STANDARD.decode(EMPTY_RDB_BASE64).expect("embedded RDB is valid base64");
+    // Length-prefixed like a bulk string, but with no trailing CRLF.
+    reply.extend_from_slice(format!("${}\r\n", rdb.len()).as_bytes());
+    reply.extend_from_slice(&rdb);
+    reply
+}
+
+/// Reads commands from `conn` and executes them until the peer disconnects.
+///
+/// Each `read()` may hold part of a command, or several pipelined ones. We
+/// execute every complete command in the buffer, keep any trailing partial
+/// command for the next read, and send all the replies in one `write()`.
+///
+/// `send_replies` is false on a replica's link to its master: the master
+/// streams writes to us and doesn't expect answers.
+fn serve(conn: &mut Connection, db: &Db, state: &SharedState, send_replies: bool) -> io::Result<()> {
+    loop {
+        // Commands can already be buffered (e.g. sent by the master in the
+        // same packet as the RDB), so parse before reading more.
+        let mut replies = Vec::new();
+        let mut consumed = 0;
+        let mut failure = None;
+
+        while consumed < conn.buf.len() {
+            match resp_parser::parse_frame(&conn.buf[consumed..]) {
+                Ok(Some((frame, used))) => {
+                    consumed += used;
+                    match frame.into_command() {
+                        Ok(args) => replies.extend(execute(&args, db, state)),
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
                         }
                     }
                 }
+                Ok(None) => break,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
             }
         }
-    }
-    address += port.as_str();
+        // Drain once per batch rather than once per command.
+        conn.buf.drain(..consumed);
 
-    let replication_state_arc = Arc::new(Mutex::new(replication_state));
-    let listener = TcpListener::bind(address).unwrap();
-    for stream in listener.incoming() {
-        let storage = Arc::clone(&storage_struct);
-        let state = Arc::clone(&replication_state_arc);
-        match stream {
-            Ok(stream) => {
-                // Spawn a new thread to handle the client
-                thread::spawn(move || {
-                    handle_client(stream, storage, state);
+        if failure.is_none() && conn.buf.len() > MAX_QUERY_BUFFER {
+            failure = Some(ProtocolError("query buffer limit exceeded".into()));
+        }
+
+        if send_replies {
+            if let Some(e) = &failure {
+                // Like Redis: report the protocol error, then hang up, since
+                // we can no longer tell where the next command starts.
+                replies.extend(error(format!("ERR Protocol error: {e}")));
+            }
+            if !replies.is_empty() {
+                conn.stream.write_all(&replies)?;
+            }
+        }
+        if let Some(e) = failure {
+            return Err(invalid_data(e));
+        }
+
+        if !conn.fill()? {
+            if !conn.buf.is_empty() {
+                println!(
+                    "[INFO] : peer closed with an incomplete command; dropped {} bytes",
+                    conn.buf.len()
+                );
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn handle_client(stream: TcpStream, db: Db, state: SharedState) {
+    let peer = stream
+        .peer_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "unknown peer".into());
+    println!("[INFO] : {peer} connected");
+
+    if let Err(e) = net_opts::enable_keepalive(&stream, TCP_KEEPALIVE_IDLE) {
+        println!("[WARN] : {peer}: could not enable TCP keepalive: {e}");
+    }
+
+    let mut conn = Connection::new(stream);
+    match serve(&mut conn, &db, &state, true) {
+        Ok(()) => println!("[INFO] : {peer} disconnected"),
+        // Covers resets, broken pipes, keepalive timeouts and protocol errors.
+        // Only this connection's thread ends; nothing else is affected.
+        Err(e) => println!("[INFO] : {peer} dropped: {e}"),
+    }
+}
+
+/// Expects a single simple-string reply to `command`, e.g. `+PONG`.
+fn request(conn: &mut Connection, command: &[&[u8]], expected: &str) -> io::Result<()> {
+    conn.stream.write_all(&encode_command(command))?;
+    match conn.read_item(resp_parser::parse_frame)? {
+        Frame::Simple(s) if s.eq_ignore_ascii_case(expected) => Ok(()),
+        other => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("expected +{expected}, master replied {other:?}"),
+        )),
+    }
+}
+
+fn handshake_with_master(host: &str, master_port: u16, own_port: u16) -> io::Result<Connection> {
+    let stream = TcpStream::connect((host, master_port))?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    net_opts::enable_keepalive(&stream, TCP_KEEPALIVE_IDLE)?;
+    let mut conn = Connection::new(stream);
+
+    request(&mut conn, &[b"PING"], "PONG")?;
+    println!("[INFO] : handshake 1/3: PING ok");
+
+    let own_port = own_port.to_string();
+    request(&mut conn, &[b"REPLCONF", b"listening-port", own_port.as_bytes()], "OK")?;
+    request(&mut conn, &[b"REPLCONF", b"capa", b"psync2"], "OK")?;
+    println!("[INFO] : handshake 2/3: REPLCONF ok");
+
+    conn.stream.write_all(&encode_command(&[b"PSYNC", b"?", b"-1"]))?;
+    match conn.read_item(resp_parser::parse_frame)? {
+        Frame::Simple(s) if s.to_ascii_uppercase().starts_with("FULLRESYNC") => {}
+        other => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("expected +FULLRESYNC, master replied {other:?}"),
+            ))
+        }
+    }
+    let rdb = conn.read_item(resp_parser::parse_rdb)?;
+    println!("[INFO] : handshake 3/3: received {}-byte RDB", rdb.len());
+
+    // From here on the master streams commands at its own pace.
+    conn.stream.set_read_timeout(None)?;
+    Ok(conn)
+}
+
+struct Config {
+    port: u16,
+    replicaof: Option<(String, u16)>,
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut config = Config { port: 6379, replicaof: None };
+    let mut args = env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--port" => {
+                let value = args.next().ok_or("--port needs a value")?;
+                config.port = value.parse().map_err(|_| format!("invalid port '{value}'"))?;
+            }
+            "--replicaof" => {
+                let value = args.next().ok_or("--replicaof needs \"<host> <port>\"")?;
+                let mut parts = value.split_whitespace();
+                let (Some(host), Some(port), None) = (parts.next(), parts.next(), parts.next()) else {
+                    return Err(format!("--replicaof expects \"<host> <port>\", got '{value}'"));
+                };
+                let port = port.parse().map_err(|_| format!("invalid master port '{port}'"))?;
+                config.replicaof = Some((host.to_string(), port));
+            }
+            other => println!("[WARN] : ignoring unknown argument '{other}'"),
+        }
+    }
+    Ok(config)
+}
+
+fn main() {
+    let config = parse_args().unwrap_or_else(|e| {
+        eprintln!("[ERROR] : {e}");
+        process::exit(1);
+    });
+
+    let db: Db = Arc::new(Mutex::new(Storage::new()));
+    let state: SharedState = Arc::new(Mutex::new(ReplicationState {
+        role: Role::Master,
+        master_replid: String::from("8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"),
+        master_repl_offset: 0,
+    }));
+
+    if let Some((host, master_port)) = &config.replicaof {
+        lock(&state).role = Role::Slave;
+        println!("[INFO] : replicating from {host}:{master_port}");
+
+        match handshake_with_master(host, *master_port, config.port) {
+            Ok(mut conn) => {
+                // Keep the link open (before, it was dropped right after the
+                // handshake) and apply what the master streams to us.
+                let (db, state) = (Arc::clone(&db), Arc::clone(&state));
+                thread::spawn(move || match serve(&mut conn, &db, &state, false) {
+                    Ok(()) => println!("[INFO] : master closed the replication link"),
+                    Err(e) => println!("[ERROR] : replication link dropped: {e}"),
                 });
             }
+            Err(e) => println!("[ERROR] : handshake with master failed: {e}"),
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", config.port)).unwrap_or_else(|e| {
+        eprintln!("[ERROR] : could not bind port {}: {e}", config.port);
+        process::exit(1);
+    });
+    println!("[INFO] : listening on port {}", config.port);
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let (db, state) = (Arc::clone(&db), Arc::clone(&state));
+                thread::spawn(move || handle_client(stream, db, state));
+            }
             Err(e) => {
-                println!("[ERROR] : {}", e);
+                println!("[ERROR] : accept failed: {e}");
+                // E.g. out of file descriptors (EMFILE): back off instead of
+                // spinning on accept() at 100% CPU.
+                thread::sleep(Duration::from_millis(100));
             }
         }
     }
